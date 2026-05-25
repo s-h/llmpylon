@@ -2273,7 +2273,7 @@ onUnmounted(() => {
     <div
       v-if="mobileMenuOpen"
       @click="mobileMenuOpen = false"
-      class="modal-overlay lg:hidden"
+      class="modal-overlay lg:hidden" style="z-index:30"
     ></div>
     <!-- Sidebar -->
     <div
