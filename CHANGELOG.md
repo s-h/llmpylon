@@ -4,6 +4,22 @@
 
 ---
 
+## v1.8.0 (2026-06-03)
+
+### 新增
+- 多 API Key 支持：每个厂商可配置多个 Key，支持粘性（同 App 同 Key）和轮询两种分配策略，Key 可设权重
+- 厂商 Slug 标识：全局唯一字母数字标识，客户端通过 `slug/model-name` 格式精确指定厂商+模型，非 `llmpylon`/slug 格式直接报错
+- 协议转换修复：tool call 流式转换 multiple tool calls index 自增、arguments 改为增量字符串、content_block_stop 补齐
+- 厂商端点聚合显示：网格/列表视图按协议类型计数（`OAI 2`）替代详细 URL 列表
+- conversation_logs 表索引优化（createdAt + clientKeyId），日志查询从全表扫描降至毫秒级
+
+### 变更
+- 编辑厂商表单重构：Key 列表编辑器（含权重、显示切换）、策略选择器、Slug 必填字段
+- 日志表新增协议列：显示客户端协议 → 厂商类型转换链路
+- 网格视图移除模型列表，卡片更精简
+
+---
+
 ## v1.7.0 (2026-05-24)
 
 ### 新增

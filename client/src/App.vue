@@ -50,7 +50,8 @@ import {
   HardDrive,
   Eye,
   EyeOff,
-  Flame
+  Flame,
+  Key
 } from 'lucide-vue-next';
 
 use([CanvasRenderer, CalendarComponent, GridComponent, LegendComponent, TooltipComponent, VisualMapComponent, HeatmapChart, LineChart, PieChart, BarChart]);
@@ -187,7 +188,7 @@ const modelsCatalog = ref([]);
 const activeProviderId = ref(null);
 const activeProviderDefaultModelId = ref(null);
 const selectedModelProviderId = ref(null);
-const newProvider = ref({ name: '', type: 'openai', baseUrl: '', apiKey: '' });
+const newProvider = ref({ name: '', slug: '', type: 'openai', baseUrl: '', apiKey: '', endpoints: [], apiKeys: [], keyStrategy: 'sticky' });
 const newManagedModel = ref({ name: '' });
 const newClientApp = ref({ name: '', providerId: null, managedModelId: null });
 const editingProvider = ref(null);
@@ -197,7 +198,11 @@ const editingApp = ref(null);
 const showAddProvider = ref(false);
 const showProviderApiKey = ref(false);
 const showCopyApiKey = ref(false);
-const showApiKeyInCard = ref({});
+const showProviderKeyStates = ref({});
+const toggleShowProviderKey = (idx) => {
+  showProviderKeyStates.value[idx] = !showProviderKeyStates.value[idx];
+};
+
 const showAddApp = ref(false);
 const showAddModel = ref(false);
 const modelRules = ref([]);
@@ -249,7 +254,7 @@ const providerModelTargetProvider = ref(null);
 const newProviderModelName = ref('');
 
 const showCopyProviderDialog = ref(false);
-const copyProviderForm = ref({ name: '', type: 'openai', baseUrl: '', apiKey: '', protocolConvert: false });
+const copyProviderForm = ref({ name: '', type: 'openai', baseUrl: '', apiKey: '', endpoints: [] });
 const copyProviderModelNames = ref([]);
 const copyDefaultModelName = ref('');
 const newCopyModelRow = ref('');
@@ -1359,16 +1364,80 @@ const nextLogsPage = async () => {
   await fetchLogs();
 };
 
+const addProviderEndpoint = (obj) => {
+  const other = obj.type === 'openai' ? 'anthropic' : 'openai';
+  if (!obj.endpoints) obj.endpoints = [];
+  obj.endpoints.push({ protocol: other, baseUrl: '' });
+};
+
+const addProviderKey = (obj) => {
+  if (!obj.apiKeys) obj.apiKeys = [];
+  obj.apiKeys.push({ apiKey: '', weight: 1 });
+};
+
 const addProvider = async () => {
-  await axios.post(`${API_BASE}/providers`, newProvider.value);
-  newProvider.value = { name: '', type: 'openai', baseUrl: '', apiKey: '', protocolConvert: false };
+  const np = newProvider.value;
+  if (!np.slug) { alert('Slug is required.'); return; }
+  if (!/^[a-zA-Z0-9]+$/.test(np.slug)) { alert('Slug must contain only letters and numbers.'); return; }
+  await axios.post(`${API_BASE}/providers`, { name: np.name, slug: np.slug, type: np.type, baseUrl: '', apiKey: np.apiKey, keyStrategy: np.keyStrategy });
+  const provs = (await axios.get(`${API_BASE}/providers`)).data;
+  const created = provs.find(p => p.name === np.name);
+  if (created) {
+    for (const e of (np.endpoints || [])) {
+      if (e.baseUrl) {
+        await axios.post(`${API_BASE}/providers/${created.id}/endpoints`, { protocol: e.protocol, baseUrl: e.baseUrl });
+      }
+    }
+    for (const k of (np.apiKeys || [])) {
+      if (k.apiKey) {
+        await axios.post(`${API_BASE}/providers/${created.id}/keys`, { apiKey: k.apiKey, weight: k.weight || 1 });
+      }
+    }
+  }
+  newProvider.value = { name: '', slug: '', type: 'openai', baseUrl: '', apiKey: '', endpoints: [], apiKeys: [], keyStrategy: 'sticky' };
   showAddProvider.value = false;
   fetchProviders();
 };
 
 const updateProvider = async () => {
   if (!editingProvider.value) return;
-  await axios.put(`${API_BASE}/providers/${editingProvider.value.id}`, editingProvider.value);
+  const ep = editingProvider.value;
+  if (ep.slug && !/^[a-zA-Z0-9]+$/.test(ep.slug)) { alert('Slug must contain only letters and numbers.'); return; }
+  await axios.put(`${API_BASE}/providers/${ep.id}`, { name: ep.name, slug: ep.slug, type: ep.type, baseUrl: ep.baseUrl, apiKey: ep.apiKey, keyStrategy: ep.keyStrategy || 'sticky' });
+  const localEndpoints = ep.endpoints || [];
+  const currentEndpointIds = new Set();
+  for (const e of localEndpoints) {
+    if (e.id) {
+      await axios.put(`${API_BASE}/providers/${ep.id}/endpoints/${e.id}`, { protocol: e.protocol, baseUrl: e.baseUrl });
+      currentEndpointIds.add(e.id);
+    } else {
+      const cres = await axios.post(`${API_BASE}/providers/${ep.id}/endpoints`, { protocol: e.protocol, baseUrl: e.baseUrl });
+      currentEndpointIds.add(cres.data.id);
+    }
+  }
+  const remoteEndpoints = (await axios.get(`${API_BASE}/providers/${ep.id}/endpoints`)).data;
+  for (const re of remoteEndpoints) {
+    if (!currentEndpointIds.has(re.id)) {
+      await axios.delete(`${API_BASE}/providers/${ep.id}/endpoints/${re.id}`);
+    }
+  }
+  const localKeys = ep.apiKeys || [];
+  const currentKeyIds = new Set();
+  for (const k of localKeys) {
+    if (k.id) {
+      await axios.put(`${API_BASE}/providers/${ep.id}/keys/${k.id}`, { apiKey: k.apiKey, weight: k.weight || 1 });
+      currentKeyIds.add(k.id);
+    } else if (k.apiKey) {
+      const cres = await axios.post(`${API_BASE}/providers/${ep.id}/keys`, { apiKey: k.apiKey, weight: k.weight || 1 });
+      currentKeyIds.add(cres.data.id);
+    }
+  }
+  const remoteKeys = (await axios.get(`${API_BASE}/providers/${ep.id}/keys`)).data;
+  for (const rk of remoteKeys) {
+    if (!currentKeyIds.has(rk.id)) {
+      await axios.delete(`${API_BASE}/providers/${ep.id}/keys/${rk.id}`);
+    }
+  }
   editingProvider.value = null;
   fetchProviders();
 };
@@ -1560,17 +1629,20 @@ const doGlobalImport = async () => {
 };
 
 const openEditModal = (provider) => {
-  editingProvider.value = { ...provider, protocolConvert: provider.protocolConvert === 1 || provider.protocolConvert === true };
+  editingProvider.value = { ...provider, endpoints: (provider.endpoints || []).map(e => ({ ...e })), apiKeys: (provider.apiKeys || []).map(k => ({ ...k })) };
   showProviderApiKey.value = false;
 };
 
 const openCopyProviderDialog = (p) => {
   copyProviderForm.value = {
     name: `${p.name} 副本`,
+    slug: p.slug ? `${p.slug}-copy` : '',
     type: p.type || 'openai',
     baseUrl: p.baseUrl || '',
     apiKey: p.apiKey || '',
-    protocolConvert: p.protocolConvert === 1 || p.protocolConvert === true
+    keyStrategy: p.keyStrategy || 'sticky',
+    endpoints: (p.endpoints || []).map(e => ({ ...e })),
+    apiKeys: (p.apiKeys || []).map(k => ({ ...k }))
   };
   copyProviderModelNames.value = (p.models || []).map((m) => m.name);
   const def = (p.models || []).find((m) => m.id === p.defaultModelId);
@@ -1619,15 +1691,21 @@ const submitCopyProvider = async () => {
   try {
     const res = await axios.post(`${API_BASE}/providers`, {
       name,
+      slug: copyProviderForm.value.slug,
       type: copyProviderForm.value.type,
       baseUrl: copyProviderForm.value.baseUrl,
       apiKey: copyProviderForm.value.apiKey || null,
-      protocolConvert: copyProviderForm.value.protocolConvert
+      keyStrategy: copyProviderForm.value.keyStrategy || 'sticky',
     });
     const newId = res.data?.id;
     if (!newId) {
       alert('创建厂商失败：服务端未返回新厂商 ID，请确认已更新后端。');
       return;
+    }
+    for (const k of (copyProviderForm.value.apiKeys || [])) {
+      if (k.apiKey) {
+        await axios.post(`${API_BASE}/providers/${newId}/keys`, { apiKey: k.apiKey, weight: k.weight || 1 });
+      }
     }
     const nameToId = {};
     for (const mname of modelsOrdered) {
@@ -2003,7 +2081,8 @@ const FALLBACK_PALETTE = [
 
 const vendorAccentColor = (provider) => {
   if (!provider) return '#3b82f6';
-  const baseUrl = provider.baseUrl || '';
+  const urls = (provider.endpoints || []).map(e => e.baseUrl).filter(Boolean);
+  const baseUrl = urls[0] || provider.baseUrl || '';
   for (const vp of VENDOR_URL_PATTERNS) {
     if (baseUrl.includes(vp.pattern)) {
       const c = VENDOR_CHART_COLORS[vp.id]?.[0];
@@ -2014,6 +2093,14 @@ const vendorAccentColor = (provider) => {
   const s = baseUrl || provider.name || '';
   for (let i = 0; i < s.length; i++) hash = ((hash << 5) - hash) + s.charCodeAt(i);
   return FALLBACK_PALETTE[Math.abs(hash) % FALLBACK_PALETTE.length];
+};
+
+const endpointCounts = (p) => {
+  const counts = {};
+  (p.endpoints || []).forEach(ep => {
+    counts[ep.protocol] = (counts[ep.protocol] || 0) + 1;
+  });
+  return counts;
 };
 
 const timeAgo = (dateStr) => {
@@ -2493,8 +2580,8 @@ onUnmounted(() => {
                 <p>在"模型规则"中添加规则（支持 * 通配符，大小写敏感），请求的 model 字段命中规则后自动替换为目标模型。</p>
               </div>
               <div class="rounded-card p-5" style="background-color:var(--color-surface-elevated);border:1px solid var(--color-border-default)">
-                <p class="text-xs font-semibold mb-1" style="color:var(--color-text-secondary)">开启协议转换</p>
-                <p>编辑厂商，打开"协议强制转换"开关，支持 OpenAI ↔ Anthropic 双向转换。例如：OpenAI 厂商开启后，客户端使用 <code>/proxy/v1/messages</code> 访问；Anthropic 厂商开启后，客户端使用 <code>/proxy/v1/chat/completions</code> 访问。</p>
+                <p class="text-xs font-semibold mb-1" style="color:var(--color-text-secondary)">多协议端点</p>
+                <p>在厂商配置中添加多个端点，每个端点指定协议（OpenAI / Anthropic）和 URL。客户端使用对应协议的 endpoint 访问时走原生路径；未配置对应协议时自动转换。例如：厂商配了 OpenAI 端点，客户端用 <code>/proxy/v1/messages</code> 访问时会自动转成 OpenAI 格式。</p>
               </div>
               <div class="rounded-card p-5" style="background-color:var(--color-surface-elevated);border:1px solid var(--color-border-default)">
                 <p class="text-xs font-semibold mb-1" style="color:var(--color-text-secondary)">删除/恢复厂商和应用</p>
@@ -2523,8 +2610,8 @@ onUnmounted(() => {
                 <p>进入"对话日志"，查看请求的 <span class="font-mono text-xs">model → actualModel</span> 和目标 URL，确认模型规则和应用绑定是否正确。</p>
               </div>
               <div class="rounded-card border border-primary bg-surface-elevated p-5">
-                <p class="text-xs font-bold text-secondary mb-1">协议错误</p>
-                <p>日志状态显示"协议错误"时，检查厂商的协议转换开关与客户端使用的 endpoint 是否匹配：转换开启时使用非原生协议，关闭时使用原生协议。</p>
+                <p class="text-xs font-bold text-secondary mb-1">请求不通过</p>
+                <p>检查厂商端点是否配置了对应客户端协议的 URL。如果客户端使用 <code>/proxy/v1/chat/completions</code> 但厂商只配了 Anthropic 端点，会自动转换——无配置错误。如仍异常，请检查 API Key、base URL 是否正确。</p>
               </div>
               <div class="rounded-card border border-primary bg-surface-elevated p-5">
                 <p class="text-xs font-bold text-secondary mb-1">流中断</p>
@@ -2625,12 +2712,12 @@ onUnmounted(() => {
                 <Check class="w-3 h-3" /> 生效中
               </div>
               
-              <div class="flex justify-between items-start mb-4">
+                <div class="flex justify-between items-start mb-4">
                 <div>
                   <h4 class="font-bold text-lg">{{ p.name }}</h4>
                   <div class="flex flex-wrap gap-1.5 mt-1">
                     <span class="text-xs px-2 py-0.5 bg-surface-elevated text-secondary rounded-full border border-primary uppercase">{{ p.type }}</span>
-                    <span v-if="p.protocolConvert" class="text-xs px-2 py-0.5 bg-amber-50 text-amber-700 rounded-full border border-amber-200 font-medium">转换</span>
+                    <span v-if="p.slug" class="text-[10px] px-1.5 py-0.5 bg-purple-50 text-purple-700 rounded-full border border-purple-100 font-mono">{{ p.slug }}</span>
                   </div>
                 </div>
                 <div class="flex gap-2">
@@ -2667,54 +2754,28 @@ onUnmounted(() => {
                 </div>
               </div>
               <div class="text-sm text-secondary break-all">
-                <span class="block font-medium text-tertiary text-xs mb-1 uppercase">基础地址</span>
-                {{ p.baseUrl }}
-              </div>
-              <div class="text-sm text-secondary break-all mt-4">
-                <span class="block font-medium text-tertiary text-xs mb-1 uppercase">托管 Key</span>
-                <div class="flex items-center gap-1">
-                  <span v-if="showApiKeyInCard[p.id]" class="font-mono text-xs break-all">{{ p.apiKey || '未设置' }}</span>
-                  <span v-else class="font-mono text-xs text-tertiary">••••••••••••</span>
-                  <button
-                    v-if="p.apiKey"
-                    @click.stop="showApiKeyInCard[p.id] = !showApiKeyInCard[p.id]"
-                    class="flex-shrink-0 p-0.5 rounded hover:bg-surface-elevated transition-colors"
-                    :title="showApiKeyInCard[p.id] ? '隐藏' : '显示'"
-                  >
-                    <EyeOff v-if="showApiKeyInCard[p.id]" class="w-3 h-3 text-tertiary" />
-                    <Eye v-else class="w-3 h-3 text-tertiary" />
-                  </button>
+                <div class="flex items-center gap-3">
+                  <span class="block font-medium text-tertiary text-xs uppercase">端点</span>
+                  <template v-if="(p.endpoints || []).length">
+                    <span v-for="(count, protocol) in endpointCounts(p)" :key="protocol"
+                          :class="['px-1.5 py-0.5 rounded text-xs font-medium', protocol === 'openai' ? 'bg-green-50 text-green-700' : 'bg-orange-50 text-orange-700']">
+                      {{ protocol === 'openai' ? 'OAI' : 'ANT' }} {{ count }}
+                    </span>
+                  </template>
+                  <span v-else class="text-xs text-tertiary">未配置</span>
                 </div>
               </div>
               <div class="text-sm text-secondary break-all mt-4">
-                <div class="flex justify-between items-center">
-                  <span class="block font-medium text-tertiary text-xs uppercase">模型</span>
-                  <button
-                    @click.stop="openAddProviderModel(p)"
-                    class="text-xs font-bold text-accent hover:underline"
-                  >
-                    添加模型
-                  </button>
-                </div>
-                <div class="flex flex-wrap gap-2 mt-2">
-                  <button
-                    v-for="m in (p.models || [])"
-                    :key="m.id"
-                    @click.stop="activateProviderModel(p.id, m.id)"
-                    :class="[
-                      'px-2 py-1 rounded text-[10px] font-semibold font-mono tracking-tight border transition-colors',
-                      p.defaultModelId === m.id ? 'bg-purple-600 text-white border-purple-600 shadow-card' : 'bg-purple-50 text-purple-700 border-purple-100 hover:border-purple-300'
-                    ]"
-                  >
-                    {{ m.name }}
-                  </button>
-                  <span v-if="!(p.models || []).length" class="text-tertiary text-xs italic">未添加</span>
-                </div>
+                <div class="flex items-center gap-1.5">
+                  <Key class="w-3 h-3 text-tertiary" />
+                  <span :class="['text-xs', (p.apiKeys || []).length ? 'text-green-600 font-medium' : 'text-tertiary']">{{ (p.apiKeys || []).length ? 'Key ' + (p.apiKeys || []).length : '未设置 Key' }}</span>
+                  <span v-if="p.keyStrategy === 'round-robin'" class="text-[10px] text-tertiary ml-1">轮询</span>
               </div>
             </div>
           </div>
           <div v-if="!showRecycleBin && providerViewMode === 'grid' && !providers.length" class="text-center py-12 glow-card text-tertiary text-sm">
             暂无厂商，点击"添加厂商"开始
+          </div>
           </div>
 
           <!-- List view -->
@@ -2738,11 +2799,19 @@ onUnmounted(() => {
                   <span class="font-bold text-sm truncate">{{ p.name }}</span>
                   <span v-if="p.active" class="shrink-0 px-1.5 py-0.5 bg-blue-100 text-accent rounded text-[10px] font-bold">生效中</span>
                   <span class="shrink-0 px-1.5 py-0.5 bg-surface-elevated text-secondary rounded text-[10px] uppercase">{{ p.type }}</span>
-                  <span v-if="p.protocolConvert" class="shrink-0 px-1.5 py-0.5 bg-amber-50 text-amber-700 rounded text-[10px] border border-amber-200">转换</span>
                 </div>
-                <div class="text-[10px] text-tertiary truncate mt-0.5">{{ p.baseUrl }}</div>
+                <div class="flex flex-wrap gap-1 mt-1">
+                  <template v-if="(p.endpoints || []).length">
+                    <span v-for="(count, protocol) in endpointCounts(p)" :key="protocol"
+                          :class="['px-1 py-0.5 rounded text-[10px] font-medium', protocol === 'openai' ? 'bg-green-50 text-green-700' : 'bg-orange-50 text-orange-700']">
+                      {{ protocol === 'openai' ? 'OAI' : 'ANT' }} {{ count }}
+                    </span>
+                  </template>
+                  <span v-else class="text-[10px] text-tertiary">未配置端点</span>
+                </div>
               </div>
-              <div class="flex gap-1 shrink-0">
+              <div class="flex items-center gap-1 shrink-0">
+                <span v-if="(p.apiKeys || []).length" class="text-green-600" title="Key 已配置 ({{ (p.apiKeys || []).length }})"><Key class="w-4 h-4" /></span>
                 <button @click.stop="openEditModal(p)" class="p-1.5 text-accent hover:bg-accent-soft rounded-btn" title="编辑"><Pencil class="w-4 h-4" /></button>
                 <button @click.stop="openCopyProviderDialog(p)" class="p-1.5 text-slate-600 hover:bg-slate-100 rounded-btn" title="复制"><Copy class="w-4 h-4" /></button>
                 <button v-if="!p.active" @click.stop="activateProvider(p.id)" class="p-1.5 text-green-600 hover:bg-green-50 rounded-btn" title="生效"><CheckCircle2 class="w-4 h-4" /></button>
@@ -2838,6 +2907,7 @@ onUnmounted(() => {
                   <h4 class="font-bold text-lg">{{ p.name }}</h4>
                   <div class="flex flex-wrap gap-1.5 mt-1">
                     <span class="text-xs px-2 py-0.5 bg-surface-elevated text-secondary rounded-full border border-primary uppercase">{{ p.type }}</span>
+                    <span v-if="p.slug" class="text-[10px] px-1.5 py-0.5 bg-purple-50 text-purple-700 rounded-full border border-purple-100 font-mono">{{ p.slug }}</span>
                     <span class="text-xs px-2 py-0.5 bg-red-50 text-red-600 rounded-full border border-red-100 font-medium">已删除</span>
                   </div>
                   <p class="text-[10px] text-tertiary mt-1">删除时间：{{ formatTime(p.deletedAt) }}</p>
@@ -4395,6 +4465,7 @@ onUnmounted(() => {
                   <th class="px-6 py-4 font-semibold text-secondary">客户端 Key</th>
                   <th class="px-6 py-4 font-semibold text-secondary">厂商</th>
                   <th class="px-6 py-4 font-semibold text-secondary">模型</th>
+                  <th class="px-6 py-4 font-semibold text-secondary">协议</th>
                   <th class="px-6 py-4 font-semibold text-secondary">路径</th>
                   <th class="px-6 py-4 font-semibold text-secondary">耗时</th>
                   <th class="px-6 py-4 font-semibold text-secondary">状态</th>
@@ -4417,6 +4488,22 @@ onUnmounted(() => {
                       <span class="text-green-600 font-bold">{{ log.model }}</span>
                       <span class="mx-2 text-tertiary">→</span>
                       <span class="text-accent font-medium">{{ log.actualModel }}</span>
+                    </template>
+                  </td>
+                  <td class="px-6 py-4 font-mono text-[10px]">
+                    <template v-if="log.needsConversion">
+                      <span v-if="log.clientProtocol === 'openai'" class="text-green-600 font-bold">OAI</span>
+                      <span v-else-if="log.clientProtocol === 'anthropic'" class="text-orange-600 font-bold">ANT</span>
+                      <span v-else class="text-secondary">{{ log.clientProtocol }}</span>
+                      <span class="mx-1 text-tertiary">→</span>
+                      <span v-if="log.providerType === 'openai'" class="text-accent font-medium">OAI</span>
+                      <span v-else-if="log.providerType === 'anthropic'" class="text-accent font-medium">ANT</span>
+                      <span v-else class="text-accent font-medium">{{ log.providerType }}</span>
+                    </template>
+                    <template v-else>
+                      <span v-if="log.clientProtocol === 'openai'" class="text-green-600 font-medium">OpenAI</span>
+                      <span v-else-if="log.clientProtocol === 'anthropic'" class="text-orange-600 font-medium">Anthropic</span>
+                      <span v-else class="text-tertiary">—</span>
                     </template>
                   </td>
                   <td class="px-6 py-4 text-secondary font-mono text-[10px] max-w-[200px]">
@@ -4719,10 +4806,6 @@ onUnmounted(() => {
             </select>
           </div>
           <div>
-            <label class="block text-xs font-bold text-tertiary uppercase mb-1">基础地址 (Base URL)</label>
-            <input v-model="copyProviderForm.baseUrl" type="text" class="w-full px-4 py-2 border border-primary rounded-btn focus:ring-accent focus:ring-2 focus:border-transparent outline-none" />
-          </div>
-          <div>
             <label class="block text-xs font-bold text-tertiary uppercase mb-1">托管 API Key</label>
             <div class="relative">
               <input v-model="copyProviderForm.apiKey" :type="showCopyApiKey ? 'text' : 'password'" placeholder="默认已填入源厂商 Key，可修改" class="w-full px-4 py-2 pr-10 border border-primary rounded-btn focus:ring-accent focus:ring-2 focus:border-transparent outline-none" />
@@ -4736,15 +4819,27 @@ onUnmounted(() => {
               </button>
             </div>
           </div>
-          <div class="flex items-center justify-between py-2">
-            <div>
-              <label class="block text-xs font-bold text-tertiary uppercase mb-0.5">协议强制转换</label>
-              <p class="text-[10px] text-tertiary">开启后只接受非原生协议的客户端请求并自动转换</p>
+          <div>
+            <div class="flex justify-between items-center mb-2">
+              <span class="text-xs font-bold text-tertiary uppercase">端点</span>
             </div>
-            <label class="relative inline-flex items-center cursor-pointer">
-              <input type="checkbox" v-model="copyProviderForm.protocolConvert" class="sr-only peer" />
-              <div class="w-11 h-6 bg-surface-elevated peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-primary after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-accent"></div>
-            </label>
+            <div class="space-y-2">
+              <div v-for="(ep, epi) in copyProviderForm.endpoints" :key="'ep-' + epi" class="flex gap-2 items-start">
+                <div class="flex-1 min-w-0 space-y-1">
+                  <div class="flex gap-2">
+                    <select v-model="ep.protocol" class="px-2 py-1.5 text-xs border border-primary rounded-btn bg-white focus:ring-accent focus:ring-2 outline-none shrink-0">
+                      <option value="openai">OpenAI</option>
+                      <option value="anthropic">Anthropic</option>
+                    </select>
+                    <input v-model="ep.baseUrl" type="text" placeholder="https://..." class="flex-1 min-w-0 px-3 py-1.5 text-sm border border-primary rounded-btn focus:ring-accent focus:ring-2 outline-none" />
+                  </div>
+                </div>
+                <button type="button" @click="copyProviderForm.endpoints.splice(epi, 1)" class="shrink-0 p-1.5 text-red-600 hover:bg-red-50 rounded-btn mt-0.5" title="删除">
+                  <Trash2 class="w-4 h-4" />
+                </button>
+              </div>
+              <button type="button" @click="copyProviderForm.endpoints.push({ protocol: copyProviderForm.type === 'openai' ? 'anthropic' : 'openai', baseUrl: '' })" class="text-xs font-bold text-accent hover:underline">+ 添加端点</button>
+            </div>
           </div>
           <div>
             <label class="block text-xs font-bold text-tertiary uppercase mb-1">默认模型（保存后生效）</label>
@@ -4800,6 +4895,11 @@ onUnmounted(() => {
             <input v-model="(editingProvider || newProvider).name" type="text" placeholder="例如: GPT-4 生产线" class="w-full px-4 py-2 border border-primary rounded-btn focus:ring-accent focus:ring-2 focus:border-transparent outline-none" />
           </div>
           <div>
+            <label class="block text-xs font-bold text-tertiary uppercase mb-1">标识 (Slug) <span class="text-red-500">*</span></label>
+            <input v-model="(editingProvider || newProvider).slug" type="text" placeholder="例如: deepseek3" pattern="[a-zA-Z0-9]+" class="w-full px-4 py-2 border border-primary rounded-btn focus:ring-accent focus:ring-2 focus:border-transparent outline-none" />
+            <p class="text-[10px] text-tertiary mt-1">客户端通过 <code class="text-accent">slug/model-name</code> 指定此厂商，全局唯一，仅允许字母和数字</p>
+          </div>
+          <div>
             <label class="block text-xs font-bold text-tertiary uppercase mb-1">厂商类型</label>
             <select v-model="(editingProvider || newProvider).type" class="w-full px-4 py-2 border border-primary rounded-btn focus:ring-accent focus:ring-2 focus:border-transparent outline-none">
               <option value="openai">OpenAI 兼容</option>
@@ -4807,32 +4907,61 @@ onUnmounted(() => {
             </select>
           </div>
           <div>
-            <label class="block text-xs font-bold text-tertiary uppercase mb-1">基础地址 (Base URL)</label>
-            <input v-model="(editingProvider || newProvider).baseUrl" type="text" placeholder="https://api.openai.com" class="w-full px-4 py-2 border border-primary rounded-btn focus:ring-accent focus:ring-2 focus:border-transparent outline-none" />
+            <label class="block text-xs font-bold text-tertiary uppercase mb-1">Key 分配策略</label>
+            <select v-model="(editingProvider || newProvider).keyStrategy" class="w-full px-4 py-2 border border-primary rounded-btn focus:ring-accent focus:ring-2 focus:border-transparent outline-none">
+              <option value="sticky">粘性（同 App 同 Key）</option>
+              <option value="round-robin">轮询（均匀分配）</option>
+            </select>
           </div>
           <div>
-            <label class="block text-xs font-bold text-tertiary uppercase mb-1">托管 API Key</label>
-            <div class="relative">
-              <input v-model="(editingProvider || newProvider).apiKey" :type="showProviderApiKey ? 'text' : 'password'" placeholder="sk-..." class="w-full px-4 py-2 pr-10 border border-primary rounded-btn focus:ring-accent focus:ring-2 focus:border-transparent outline-none" />
-              <button
-                @click="showProviderApiKey = !showProviderApiKey"
-                class="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded hover:bg-surface-elevated transition-colors"
-                :title="showProviderApiKey ? '隐藏' : '显示'"
-              >
-                <EyeOff v-if="showProviderApiKey" class="w-4 h-4 text-tertiary" />
-                <Eye v-else class="w-4 h-4 text-tertiary" />
-              </button>
+            <div class="flex justify-between items-center mb-2">
+              <div class="flex items-center gap-4">
+                <span class="text-xs font-bold text-tertiary uppercase">托管 API Key</span>
+                <span class="text-xs font-bold text-tertiary uppercase">权重</span>
+              </div>
+            </div>
+            <div class="space-y-2">
+              <div v-for="(ak, aki) in ((editingProvider || newProvider).apiKeys || [])" :key="'ak-' + aki" class="flex gap-2 items-start">
+                <div class="flex-1 min-w-0">
+                  <div class="flex gap-2 items-center">
+                    <div class="relative flex-1">
+                      <input v-model="ak.apiKey" :type="showProviderKeyStates[aki] ? 'text' : 'password'" placeholder="sk-..." class="w-full px-3 py-1.5 pr-8 text-sm border border-primary rounded-btn focus:ring-accent focus:ring-2 outline-none" />
+                      <button type="button" @click="toggleShowProviderKey(aki)" class="absolute right-1 top-1/2 -translate-y-1/2 p-1 rounded hover:bg-surface-elevated transition-colors">
+                        <EyeOff v-if="showProviderKeyStates[aki]" class="w-3.5 h-3.5 text-tertiary" />
+                        <Eye v-else class="w-3.5 h-3.5 text-tertiary" />
+                      </button>
+                    </div>
+                    <input v-model.number="ak.weight" type="number" min="1" placeholder="1" class="w-16 px-2 py-1.5 text-sm border border-primary rounded-btn focus:ring-accent focus:ring-2 outline-none text-center" title="权重（越大分配越多）" />
+                    <button type="button" @click="((editingProvider || newProvider).apiKeys || []).splice(aki, 1)" class="shrink-0 p-1.5 text-red-600 hover:bg-red-50 rounded-btn" title="删除">
+                      <Trash2 class="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <button type="button" @click="addProviderKey(editingProvider || newProvider)" class="text-xs font-bold text-accent hover:underline">+ 添加 Key</button>
             </div>
           </div>
-          <div class="flex items-center justify-between py-2">
-            <div>
-              <label class="block text-xs font-bold text-tertiary uppercase mb-0.5">协议强制转换</label>
-              <p class="text-[10px] text-tertiary">开启后只接受非原生协议的客户端请求并自动转换</p>
+          <div>
+            <div class="flex justify-between items-center mb-2">
+              <span class="text-xs font-bold text-tertiary uppercase">端点</span>
             </div>
-            <label class="relative inline-flex items-center cursor-pointer">
-              <input type="checkbox" v-model="(editingProvider || newProvider).protocolConvert" class="sr-only peer" />
-              <div class="w-11 h-6 bg-surface-elevated peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-primary after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-accent"></div>
-            </label>
+            <div class="space-y-2">
+              <div v-for="(ep, epi) in ((editingProvider || newProvider).endpoints || [])" :key="'ep-' + epi" class="flex gap-2 items-start">
+                <div class="flex-1 min-w-0 space-y-1">
+                  <div class="flex gap-2">
+                    <select v-model="ep.protocol" class="px-2 py-1.5 text-xs border border-primary rounded-btn bg-white focus:ring-accent focus:ring-2 outline-none shrink-0">
+                      <option value="openai">OpenAI</option>
+                      <option value="anthropic">Anthropic</option>
+                    </select>
+                    <input v-model="ep.baseUrl" type="text" placeholder="https://..." class="flex-1 min-w-0 px-3 py-1.5 text-sm border border-primary rounded-btn focus:ring-accent focus:ring-2 outline-none" />
+                  </div>
+                </div>
+                <button type="button" @click="((editingProvider || newProvider).endpoints || []).splice(epi, 1)" class="shrink-0 p-1.5 text-red-600 hover:bg-red-50 rounded-btn mt-0.5" title="删除">
+                  <Trash2 class="w-4 h-4" />
+                </button>
+              </div>
+              <button type="button" @click="addProviderEndpoint(editingProvider || newProvider)" class="text-xs font-bold text-accent hover:underline">+ 添加端点</button>
+            </div>
           </div>
         </div>
         <div class="flex gap-3 mt-8">
@@ -5021,6 +5150,19 @@ onUnmounted(() => {
               <span v-if="!selectedLog.actualModel || selectedLog.model === selectedLog.actualModel">{{ selectedLog.model }}</span>
               <span v-else>{{ selectedLog.model }} → {{ selectedLog.actualModel }}</span>
               @ {{ selectedLog.providerName }}
+              <span v-if="selectedLog.clientProtocol" class="ml-3">
+                <template v-if="selectedLog.needsConversion">
+                  <span v-if="selectedLog.clientProtocol === 'openai'" class="text-green-600 font-bold">OAI</span>
+                  <span v-else-if="selectedLog.clientProtocol === 'anthropic'" class="text-orange-600 font-bold">ANT</span>
+                  <span class="mx-1 text-tertiary">→</span>
+                  <span v-if="selectedLog.providerType === 'openai'" class="text-accent font-medium">OAI</span>
+                  <span v-else-if="selectedLog.providerType === 'anthropic'" class="text-accent font-medium">ANT</span>
+                </template>
+                <template v-else>
+                  <span v-if="selectedLog.clientProtocol === 'openai'" class="text-green-600 font-medium">OpenAI</span>
+                  <span v-else-if="selectedLog.clientProtocol === 'anthropic'" class="text-orange-600 font-medium">Anthropic</span>
+                </template>
+              </span>
             </p>
           </div>
           <button type="button" @click="closeLogDetail" class="p-2 hover:bg-surface-elevated rounded-full transition-colors">

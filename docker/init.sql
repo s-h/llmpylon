@@ -10,10 +10,20 @@ CREATE TABLE IF NOT EXISTS providers (
   apiKey TEXT,
   defaultModelId INTEGER,
   active INTEGER DEFAULT 0,
-  protocolConvert INTEGER DEFAULT 0,
   deletedAt DATETIME,
   createdAt DATETIME,
   position INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS provider_endpoints (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  providerId INTEGER NOT NULL,
+  protocol TEXT NOT NULL CHECK(protocol IN ('openai', 'anthropic')),
+  baseUrl TEXT NOT NULL,
+  position INTEGER DEFAULT 0,
+  createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(providerId, protocol),
+  FOREIGN KEY (providerId) REFERENCES providers(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS managed_models (
@@ -35,7 +45,8 @@ CREATE TABLE IF NOT EXISTS provider_models (
 );
 
 CREATE INDEX IF NOT EXISTS idx_provider_models_providerId ON provider_models(providerId);
-CREATE INDEX IF NOT EXISTS idx_provider_providerId ON provider_models(modelId);
+CREATE INDEX IF NOT EXISTS idx_provider_models_modelId ON provider_models(modelId);
+CREATE INDEX IF NOT EXISTS idx_provider_endpoints_providerId ON provider_endpoints(providerId);
 
 CREATE TABLE IF NOT EXISTS admin_users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -368,7 +368,7 @@
     "switchProvider": "Switch Provider & Default Model",
     "createApp": "Create App & Bind Model",
     "modelRules": "Model Rule Mapping",
-    "protocolConvert": "Protocol Conversion",
+    "protocolConvert": "Multi-Protocol Endpoints",
     "deleteRestore": "Delete / Restore",
     "notifications": "Webhook Notifications",
     "statsConfig": "Stats & Config",

@@ -17,6 +17,7 @@ async function setupDb() {
         CREATE TABLE IF NOT EXISTS providers (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
+            slug TEXT,
             type TEXT NOT NULL, -- 'openai' or 'anthropic'
             baseUrl TEXT NOT NULL,
             apiKey TEXT,
@@ -85,6 +86,52 @@ async function setupDb() {
 
     await db.exec('CREATE INDEX IF NOT EXISTS idx_provider_models_providerId ON provider_models(providerId)');
     await db.exec('CREATE INDEX IF NOT EXISTS idx_provider_models_modelId ON provider_models(modelId)');
+
+    await db.exec(`
+        CREATE TABLE IF NOT EXISTS provider_endpoints (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            providerId INTEGER NOT NULL,
+            protocol TEXT NOT NULL CHECK(protocol IN ('openai', 'anthropic')),
+            baseUrl TEXT NOT NULL,
+            position INTEGER DEFAULT 0,
+            createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(providerId, protocol),
+            FOREIGN KEY (providerId) REFERENCES providers(id) ON DELETE CASCADE
+        )
+    `);
+    await db.exec('CREATE INDEX IF NOT EXISTS idx_provider_endpoints_providerId ON provider_endpoints(providerId)');
+
+    await db.exec(`
+        CREATE TABLE IF NOT EXISTS provider_api_keys (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            providerId INTEGER NOT NULL,
+            apiKey TEXT NOT NULL,
+            weight INTEGER DEFAULT 1,
+            position INTEGER DEFAULT 0,
+            createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (providerId) REFERENCES providers(id) ON DELETE CASCADE
+        )
+    `);
+    await db.exec('CREATE INDEX IF NOT EXISTS idx_provider_api_keys_providerId ON provider_api_keys(providerId)');
+
+    // Migration: add keyStrategy to providers
+    const provCols2 = await db.all('PRAGMA table_info(providers)');
+    const provColNames2 = provCols2.map(c => c.name);
+    if (!provColNames2.includes('keyStrategy')) {
+        await db.exec("ALTER TABLE providers ADD COLUMN keyStrategy TEXT DEFAULT 'sticky'");
+    }
+
+    // Migration: populate provider_api_keys from existing providers.apiKey
+    const existingKeys = await db.all('SELECT COUNT(*) as cnt FROM provider_api_keys');
+    if (!existingKeys[0]?.cnt) {
+        const providersWithKey = await db.all('SELECT id, apiKey FROM providers WHERE apiKey IS NOT NULL AND apiKey != \'\'');
+        for (const p of providersWithKey) {
+            await db.run(
+                'INSERT INTO provider_api_keys (providerId, apiKey, weight, position) VALUES (?, ?, 1, 0)',
+                [p.id, p.apiKey]
+            );
+        }
+    }
 
     await db.exec(`
         CREATE TABLE IF NOT EXISTS stats_events (
@@ -177,6 +224,38 @@ async function setupDb() {
     const unpositionedProviders = await db.all('SELECT id FROM providers WHERE position IS NULL ORDER BY id ASC');
     for (let i = 0; i < unpositionedProviders.length; i++) {
         await db.run('UPDATE providers SET position = ? WHERE id = ?', [i, unpositionedProviders[i].id]);
+    }
+
+    // Migration: add slug to providers + auto-generate
+    const slugCols = await db.all('PRAGMA table_info(providers)');
+    const slugColNames = slugCols.map(c => c.name);
+    if (!slugColNames.includes('slug')) {
+        await db.exec('ALTER TABLE providers ADD COLUMN slug TEXT');
+    }
+    // Clean up existing slugs: only alphanumeric
+    const allProviders = await db.all('SELECT id, name, slug FROM providers ORDER BY id');
+    for (const p of allProviders) {
+        let newSlug = (p.slug || p.name).toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (!newSlug) newSlug = 'provider' + p.id;
+        let suffix = '';
+        while (await db.get('SELECT id FROM providers WHERE slug = ? AND id != ?', [newSlug + suffix, p.id])) {
+            suffix = suffix ? (parseInt(suffix) + 1).toString() : '2';
+        }
+        if (newSlug + suffix !== p.slug) {
+            await db.run('UPDATE providers SET slug = ? WHERE id = ?', [newSlug + suffix, p.id]);
+        }
+    }
+
+    // Migration: populate provider_endpoints from existing providers.baseUrl
+    const existingEndpoints = await db.all('SELECT COUNT(*) as cnt FROM provider_endpoints');
+    if (!existingEndpoints[0]?.cnt) {
+        const providersForEndpoints = await db.all('SELECT id, type, baseUrl FROM providers WHERE baseUrl IS NOT NULL AND baseUrl != \'\'');
+        for (const p of providersForEndpoints) {
+            await db.run(
+                'INSERT OR IGNORE INTO provider_endpoints (providerId, protocol, baseUrl, position) VALUES (?, ?, ?, 0)',
+                [p.id, p.type, p.baseUrl]
+            );
+        }
     }
 
     // Migration: managed_models columns
@@ -278,6 +357,12 @@ async function setupDb() {
     await addLogCol('streamDurationMs', 'INTEGER');
     await addLogCol('disconnectReason', 'TEXT');
     await addLogCol('clientApp', 'TEXT');
+    await addLogCol('clientProtocol', 'TEXT');
+    await addLogCol('needsConversion', 'INTEGER DEFAULT 0');
+
+    // Indices for conversation_logs performance
+    await db.exec('CREATE INDEX IF NOT EXISTS idx_conversation_logs_createdAt ON conversation_logs(createdAt)');
+    await db.exec('CREATE INDEX IF NOT EXISTS idx_conversation_logs_clientKeyId ON conversation_logs(clientKeyId)');
 
     // Migration for stats_events
     const statsEvtCols = await db.all('PRAGMA table_info(stats_events)');

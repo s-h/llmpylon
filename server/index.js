@@ -395,6 +395,35 @@ async function buildUpstreamHeaders(clientHeaders, providerApiKey, isStream, isA
     return upstreamHeaders;
 }
 
+const rrCounters = {};
+
+function selectKey(keys, clientKeyId, strategy) {
+    if (!keys || keys.length === 0) return null;
+    if (keys.length === 1) return keys[0];
+
+    if (strategy === 'round-robin') {
+        const key = keys[rrCounters.counter % keys.length];
+        rrCounters.counter = (rrCounters.counter || 0) + 1;
+        return key;
+    }
+
+    // sticky: weighted hash on clientKeyId
+    const totalWeight = keys.reduce((s, k) => s + Math.max(k.weight || 1, 1), 0);
+    let hash = 0;
+    const str = String(clientKeyId || 'default');
+    for (let i = 0; i < str.length; i++) {
+        hash = ((hash << 5) - hash) + str.charCodeAt(i);
+        hash |= 0;
+    }
+    const target = Math.abs(hash) % totalWeight;
+    let running = 0;
+    for (const key of keys) {
+        running += Math.max(key.weight || 1, 1);
+        if (target < running) return key;
+    }
+    return keys[keys.length - 1];
+}
+
 async function runRetentionPurge() {
     if (!db) return;
     const logDays = await getAppSettingInt(APP_SETTINGS_KEYS.LOG_RETENTION_DAYS, 0);
@@ -499,18 +528,6 @@ function buildTargetUrl(baseUrl, pathSuffix, providerType, needsConvert) {
         url += pathSuffix;
     }
     return url;
-}
-
-function isProtocolNative(providerType, isOpenAI, isAnthropic) {
-    if (providerType === 'openai') return isOpenAI;
-    if (providerType === 'anthropic') return isAnthropic;
-    return false;
-}
-
-function getProtocolError(isOpenAI, isAnthropic) {
-    if (isOpenAI) return '协议错误：OpenAI 协议的客户端不能直接访问此厂商';
-    if (isAnthropic) return '协议错误：Anthropic 协议的客户端不能直接访问此厂商';
-    return '协议错误：不支持的协议';
 }
 
 function convertAnthropicToolsToOpenAI(tools) {
@@ -654,12 +671,41 @@ function convertOpenAIMessagesToAnthropic(messages) {
             continue;
         }
         if (msg.role === 'user') {
-            result.push({ role: 'user', content: [{ type: 'text', text: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content) }] });
+            if (typeof msg.content === 'string') {
+                result.push({ role: 'user', content: [{ type: 'text', text: msg.content }] });
+            } else if (Array.isArray(msg.content)) {
+                const blocks = [];
+                for (const block of msg.content) {
+                    if (block.type === 'text') {
+                        blocks.push({ type: 'text', text: block.text });
+                    } else if (block.type === 'image_url') {
+                        const img = block.image_url || {};
+                        blocks.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: img.url || '' } });
+                    } else {
+                        blocks.push(block);
+                    }
+                }
+                result.push({ role: 'user', content: blocks });
+            } else {
+                result.push({ role: 'user', content: [{ type: 'text', text: JSON.stringify(msg.content) }] });
+            }
             continue;
         }
         if (msg.role === 'assistant') {
             const content = [];
-            if (msg.content) content.push({ type: 'text', text: msg.content });
+            if (typeof msg.content === 'string') {
+                if (msg.content) content.push({ type: 'text', text: msg.content });
+            } else if (Array.isArray(msg.content)) {
+                for (const block of msg.content) {
+                    if (block.type === 'text') {
+                        content.push({ type: 'text', text: block.text });
+                    } else if (block.type === 'thinking') {
+                        content.push({ type: 'thinking', thinking: block.thinking || '' });
+                    } else {
+                        content.push(block);
+                    }
+                }
+            }
             if (msg.reasoning_content) content.push({ type: 'thinking', thinking: msg.reasoning_content });
             if (msg.tool_calls) {
                 for (const tc of msg.tool_calls) {
@@ -722,6 +768,11 @@ function convertOpenAIStreamToAnthropic(chunkText, state) {
                         if (delta.tool_calls) {
                             for (const tc of delta.tool_calls) {
                                 if (tc.id && tc.function && tc.function.name) {
+                                    if (state.inToolCall) {
+                                        result += 'event: content_block_stop\ndata: {"type":"content_block_stop","index":' + state.blockIndex + '}\n\n';
+                                        state.inToolCall = false;
+                                        state.blockIndex++;
+                                    }
                                     if (state.thinkingBlockOpen) {
                                         result += 'event: content_block_delta\ndata: {"type":"content_block_delta","index":' + state.blockIndex + ',"delta":{"type":"signature_delta","signature":"' + (state.messageId || 'msg_unknown') + '"}}\n\n';
                                         result += 'event: content_block_stop\ndata: {"type":"content_block_stop","index":' + state.blockIndex + '}\n\n';
@@ -740,7 +791,7 @@ function convertOpenAIStreamToAnthropic(chunkText, state) {
                                     }) + '\n\n';
                                     state.inToolCall = true;
                                 }
-                                if (tc.function && tc.function.arguments != null && state.inToolCall) {
+                                if (tc.function && tc.function.arguments != null && state.inToolCall && tc.function.arguments !== '') {
                                     result += 'event: content_block_delta\ndata: ' + JSON.stringify({
                                         type: 'content_block_delta',
                                         index: state.blockIndex,
@@ -869,7 +920,11 @@ function convertAnthropicStreamToOpenAI(chunkText, state) {
                     const parsed = JSON.parse(data);
                     const cb = parsed.content_block || {};
                     if (cb.type === 'tool_use') {
+                        state.toolCallIndex = (state.toolCallIndex || -1) + 1;
                         state.pendingToolCall = { id: cb.id, name: cb.name };
+                        result += 'data: ' + JSON.stringify({
+                            choices: [{ index: 0, delta: { tool_calls: [{ index: state.toolCallIndex, id: cb.id, type: 'function', function: { name: cb.name, arguments: '' } }] }, finish_reason: null }]
+                        }) + '\n\n';
                     }
                 } catch (e) { }
             } else if (currentEvent === 'content_block_delta' && data) {
@@ -885,9 +940,8 @@ function convertAnthropicStreamToOpenAI(chunkText, state) {
                             choices: [{ index: 0, delta: { reasoning_content: delta.thinking }, finish_reason: null }]
                         }) + '\n\n';
                     } else if (delta.type === 'input_json_delta' && state.pendingToolCall) {
-                        state.pendingToolCall.argsAcc = (state.pendingToolCall.argsAcc || '') + (delta.partial_json || '');
                         result += 'data: ' + JSON.stringify({
-                            choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: state.pendingToolCall.id, type: 'function', function: { name: state.pendingToolCall.name, arguments: state.pendingToolCall.argsAcc } }] }, finish_reason: null }]
+                            choices: [{ index: 0, delta: { tool_calls: [{ index: state.toolCallIndex, function: { arguments: delta.partial_json || '' } }] }, finish_reason: null }]
                         }) + '\n\n';
                     }
                 } catch (e) {
@@ -1128,9 +1182,23 @@ app.get('/api/providers', async (req, res) => {
         if (!modelsByProvider.has(row.providerId)) modelsByProvider.set(row.providerId, []);
         modelsByProvider.get(row.providerId).push({ id: row.modelId, name: row.modelName });
     }
+    const endpoints = await db.all('SELECT * FROM provider_endpoints ORDER BY position ASC, id ASC');
+    const endpointsByProvider = new Map();
+    for (const e of endpoints) {
+        if (!endpointsByProvider.has(e.providerId)) endpointsByProvider.set(e.providerId, []);
+        endpointsByProvider.get(e.providerId).push(e);
+    }
+    const apiKeys = await db.all('SELECT * FROM provider_api_keys ORDER BY position ASC, id ASC');
+    const keysByProvider = new Map();
+    for (const k of apiKeys) {
+        if (!keysByProvider.has(k.providerId)) keysByProvider.set(k.providerId, []);
+        keysByProvider.get(k.providerId).push({ id: k.id, apiKey: k.apiKey, weight: k.weight, position: k.position });
+    }
     const enriched = providers.map((p) => ({
         ...p,
-        models: modelsByProvider.get(p.id) || []
+        models: modelsByProvider.get(p.id) || [],
+        endpoints: endpointsByProvider.get(p.id) || [],
+        apiKeys: keysByProvider.get(p.id) || []
     }));
     res.json(enriched);
 });
@@ -1154,20 +1222,52 @@ app.put('/api/models/reorder', async (req, res) => {
 });
 
 app.post('/api/providers', async (req, res) => {
-    const { name, type, baseUrl, apiKey, protocolConvert } = req.body;
+    const { name, slug, type, baseUrl, apiKey, keyStrategy } = req.body;
+    if (!slug) {
+        return res.status(400).json({ error: 'Slug is required.' });
+    }
+    if (!/^[a-zA-Z0-9]+$/.test(slug)) {
+        return res.status(400).json({ error: 'Slug must contain only letters and numbers.' });
+    }
+    const dup = await db.get('SELECT id FROM providers WHERE slug = ?', [slug]);
+    if (dup) {
+        return res.status(400).json({ error: `Slug '${slug}' is already in use.` });
+    }
     const result = await db.run(
-        'INSERT INTO providers (name, type, baseUrl, apiKey, protocolConvert) VALUES (?, ?, ?, ?, ?)',
-        [name, type, baseUrl, apiKey, protocolConvert ? 1 : 0]
+        'INSERT INTO providers (name, slug, type, baseUrl, apiKey) VALUES (?, ?, ?, ?, ?)',
+        [name, slug, type, baseUrl || '', apiKey]
     );
-    res.status(201).json({ id: result.lastID });
+    const providerId = result.lastID;
+    if (baseUrl) {
+        await db.run(
+            'INSERT OR IGNORE INTO provider_endpoints (providerId, protocol, baseUrl, position) VALUES (?, ?, ?, 0)',
+            [providerId, type, baseUrl]
+        );
+    }
+    if (apiKey) {
+        await db.run(
+            'INSERT INTO provider_api_keys (providerId, apiKey, weight, position) VALUES (?, ?, 1, 0)',
+            [providerId, apiKey]
+        );
+    }
+    res.status(201).json({ id: providerId });
 });
 
 app.put('/api/providers/:id', async (req, res) => {
     const { id } = req.params;
-    const { name, type, baseUrl, apiKey, protocolConvert } = req.body;
+    const { name, slug, type, baseUrl, apiKey, keyStrategy } = req.body;
+    if (slug) {
+        if (!/^[a-zA-Z0-9]+$/.test(slug)) {
+            return res.status(400).json({ error: 'Slug must contain only letters and numbers.' });
+        }
+        const dup = await db.get('SELECT id FROM providers WHERE slug = ? AND id != ?', [slug, id]);
+        if (dup) {
+            return res.status(400).json({ error: `Slug '${slug}' is already in use.` });
+        }
+    }
     await db.run(
-        'UPDATE providers SET name = ?, type = ?, baseUrl = ?, apiKey = ?, protocolConvert = ? WHERE id = ?',
-        [name, type, baseUrl, apiKey, protocolConvert ? 1 : 0, id]
+        'UPDATE providers SET name = ?, slug = COALESCE(?, slug), type = ?, baseUrl = ?, apiKey = ?, keyStrategy = ? WHERE id = ?',
+        [name, slug || null, type, baseUrl || '', apiKey, keyStrategy || 'sticky', id]
     );
     res.sendStatus(200);
 });
@@ -1272,9 +1372,16 @@ app.get('/api/providers/deleted', async (req, res) => {
         if (!modelsByProvider.has(row.providerId)) modelsByProvider.set(row.providerId, []);
         modelsByProvider.get(row.providerId).push({ id: row.modelId, name: row.modelName });
     }
+    const endpoints = await db.all('SELECT * FROM provider_endpoints ORDER BY position ASC, id ASC');
+    const endpointsByProvider = new Map();
+    for (const e of endpoints) {
+        if (!endpointsByProvider.has(e.providerId)) endpointsByProvider.set(e.providerId, []);
+        endpointsByProvider.get(e.providerId).push(e);
+    }
     const enriched = providers.map((p) => ({
         ...p,
-        models: modelsByProvider.get(p.id) || []
+        models: modelsByProvider.get(p.id) || [],
+        endpoints: endpointsByProvider.get(p.id) || []
     }));
     res.json(enriched);
 });
@@ -1287,9 +1394,122 @@ app.post('/api/providers/:id/restore', async (req, res) => {
 
 app.delete('/api/providers/:id/permanent', async (req, res) => {
     const { id } = req.params;
+    await db.run('DELETE FROM provider_endpoints WHERE providerId = ?', [id]);
     await db.run('DELETE FROM provider_models WHERE providerId = ?', [id]);
     await cleanupOrphanedModels();
     await db.run('DELETE FROM providers WHERE id = ?', [id]);
+    res.sendStatus(200);
+});
+
+// Provider Endpoints CRUD
+app.get('/api/providers/:id/endpoints', async (req, res) => {
+    const { id } = req.params;
+    const endpoints = await db.all(
+        'SELECT * FROM provider_endpoints WHERE providerId = ? ORDER BY position ASC, id ASC',
+        [id]
+    );
+    res.json(endpoints);
+});
+
+app.post('/api/providers/:id/endpoints', async (req, res) => {
+    const { id } = req.params;
+    const { protocol, baseUrl } = req.body;
+    if (!protocol || !['openai', 'anthropic'].includes(protocol)) {
+        return res.status(400).json({ error: '协议必须是 openai 或 anthropic' });
+    }
+    if (!baseUrl) {
+        return res.status(400).json({ error: 'URL 不能为空' });
+    }
+    const existing = await db.get(
+        'SELECT id FROM provider_endpoints WHERE providerId = ? AND protocol = ?',
+        [id, protocol]
+    );
+    if (existing) {
+        return res.status(409).json({ error: `该厂商已配置 ${protocol} 协议的端点` });
+    }
+    const pos = await db.get('SELECT COALESCE(MAX(position), -1) + 1 as nextPos FROM provider_endpoints WHERE providerId = ?', [id]);
+    const result = await db.run(
+        'INSERT INTO provider_endpoints (providerId, protocol, baseUrl, position) VALUES (?, ?, ?, ?)',
+        [id, protocol, baseUrl, pos.nextPos]
+    );
+    res.status(201).json({ id: result.lastID });
+});
+
+app.put('/api/providers/:id/endpoints/:eid', async (req, res) => {
+    const { id, eid } = req.params;
+    const { protocol, baseUrl } = req.body;
+    if (protocol && !['openai', 'anthropic'].includes(protocol)) {
+        return res.status(400).json({ error: '协议必须是 openai 或 anthropic' });
+    }
+    if (protocol) {
+        const dup = await db.get(
+            'SELECT id FROM provider_endpoints WHERE providerId = ? AND protocol = ? AND id != ?',
+            [id, protocol, eid]
+        );
+        if (dup) {
+            return res.status(409).json({ error: `该厂商已配置 ${protocol} 协议的端点` });
+        }
+    }
+    const sets = [];
+    const vals = [];
+    if (protocol !== undefined) { sets.push('protocol = ?'); vals.push(protocol); }
+    if (baseUrl !== undefined) { sets.push('baseUrl = ?'); vals.push(baseUrl); }
+    if (sets.length === 0) return res.status(400).json({ error: '没有需要更新的字段' });
+    vals.push(eid);
+    await db.run(`UPDATE provider_endpoints SET ${sets.join(', ')} WHERE id = ?`, vals);
+    res.sendStatus(200);
+});
+
+app.delete('/api/providers/:id/endpoints/:eid', async (req, res) => {
+    const { id, eid } = req.params;
+    const count = await db.get('SELECT COUNT(*) as cnt FROM provider_endpoints WHERE providerId = ?', [id]);
+    if (count.cnt <= 1) {
+        return res.status(400).json({ error: '至少需保留一个端点' });
+    }
+    await db.run('DELETE FROM provider_endpoints WHERE id = ? AND providerId = ?', [eid, id]);
+    res.sendStatus(200);
+});
+
+// Provider API Keys CRUD
+app.get('/api/providers/:id/keys', async (req, res) => {
+    const { id } = req.params;
+    const keys = await db.all(
+        'SELECT * FROM provider_api_keys WHERE providerId = ? ORDER BY position ASC, id ASC',
+        [id]
+    );
+    res.json(keys.map(k => ({ ...k, apiKey: '***' })));
+});
+
+app.post('/api/providers/:id/keys', async (req, res) => {
+    const { id } = req.params;
+    const { apiKey, weight } = req.body;
+    if (!apiKey) {
+        return res.status(400).json({ error: 'API Key 不能为空' });
+    }
+    const pos = await db.get('SELECT COALESCE(MAX(position), -1) + 1 as nextPos FROM provider_api_keys WHERE providerId = ?', [id]);
+    const result = await db.run(
+        'INSERT INTO provider_api_keys (providerId, apiKey, weight, position) VALUES (?, ?, ?, ?)',
+        [id, apiKey, weight || 1, pos.nextPos]
+    );
+    res.status(201).json({ id: result.lastID });
+});
+
+app.put('/api/providers/:id/keys/:kid', async (req, res) => {
+    const { id, kid } = req.params;
+    const { apiKey, weight } = req.body;
+    const sets = [];
+    const vals = [];
+    if (apiKey !== undefined) { sets.push('apiKey = ?'); vals.push(apiKey); }
+    if (weight !== undefined) { sets.push('weight = ?'); vals.push(weight); }
+    if (sets.length === 0) return res.status(400).json({ error: '没有需要更新的字段' });
+    vals.push(kid);
+    await db.run(`UPDATE provider_api_keys SET ${sets.join(', ')} WHERE id = ? AND providerId = ?`, [...vals, id]);
+    res.sendStatus(200);
+});
+
+app.delete('/api/providers/:id/keys/:kid', async (req, res) => {
+    const { id, kid } = req.params;
+    await db.run('DELETE FROM provider_api_keys WHERE id = ? AND providerId = ?', [kid, id]);
     res.sendStatus(200);
 });
 
@@ -1309,15 +1529,32 @@ app.get('/api/providers/export', async (req, res) => {
         modelsByProvider.get(row.providerId).push({ id: row.modelId, name: row.modelName });
     }
 
+    const endpoints = await db.all('SELECT * FROM provider_endpoints ORDER BY providerId ASC, position ASC, id ASC');
+    const endpointsByProvider = new Map();
+    for (const e of endpoints) {
+        if (!endpointsByProvider.has(e.providerId)) endpointsByProvider.set(e.providerId, []);
+        endpointsByProvider.get(e.providerId).push(e);
+    }
+
+    const apiKeys = await db.all('SELECT * FROM provider_api_keys ORDER BY providerId ASC, position ASC, id ASC');
+    const apiKeysByProvider = new Map();
+    for (const k of apiKeys) {
+        if (!apiKeysByProvider.has(k.providerId)) apiKeysByProvider.set(k.providerId, []);
+        apiKeysByProvider.get(k.providerId).push(k);
+    }
+
     const exportData = providers.map((p) => ({
         name: p.name,
+        slug: p.slug || '',
         type: p.type,
         baseUrl: p.baseUrl,
         apiKey: p.apiKey || '',
+        apiKeys: (apiKeysByProvider.get(p.id) || []).map(k => ({ apiKey: k.apiKey, weight: k.weight })),
         defaultModel: modelsByProvider.get(p.id)?.find(m => m.id === p.defaultModelId)?.name || null,
         models: modelsByProvider.get(p.id)?.map(m => m.name) || [],
         active: p.active === 1,
-        protocolConvert: p.protocolConvert === 1
+        keyStrategy: p.keyStrategy || 'sticky',
+        endpoints: (endpointsByProvider.get(p.id) || []).map(e => ({ protocol: e.protocol, baseUrl: e.baseUrl }))
     }));
 
     res.json({
@@ -1349,9 +1586,33 @@ app.post('/api/providers/import', async (req, res) => {
         if (existingId && mergeStrategy[p.name] === 'overwrite') {
             // 更新现有厂商
             await db.run(
-                'UPDATE providers SET type = ?, baseUrl = ?, apiKey = ?, active = ?, protocolConvert = ? WHERE id = ?',
-                [p.type, p.baseUrl, p.apiKey || null, p.active ? 1 : 0, p.protocolConvert ? 1 : 0, existingId]
+                'UPDATE providers SET type = ?, baseUrl = ?, slug = COALESCE(?, slug), apiKey = ?, keyStrategy = ?, active = ? WHERE id = ?',
+                [p.type, p.baseUrl || '', p.slug || null, p.apiKey || null, p.keyStrategy || 'sticky', p.active ? 1 : 0, existingId]
             );
+            // Sync API keys
+            await db.run('DELETE FROM provider_api_keys WHERE providerId = ?', [existingId]);
+            const keysToImport = (p.apiKeys && p.apiKeys.length > 0) ? p.apiKeys : (p.apiKey ? [{ apiKey: p.apiKey, weight: 1 }] : []);
+            for (let ki = 0; ki < keysToImport.length; ki++) {
+                await db.run('INSERT INTO provider_api_keys (providerId, apiKey, weight, position) VALUES (?, ?, ?, ?)',
+                    [existingId, keysToImport[ki].apiKey, keysToImport[ki].weight || 1, ki]);
+            }
+            // Sync endpoints
+            await db.run('DELETE FROM provider_endpoints WHERE providerId = ?', [existingId]);
+            const seenEndpoints = new Set();
+            const allEndpoints = [];
+            if (p.baseUrl) allEndpoints.push({ protocol: p.type, baseUrl: p.baseUrl });
+            for (const e of (p.endpoints || [])) {
+                if (!allEndpoints.some(x => x.protocol === e.protocol)) allEndpoints.push(e);
+            }
+            for (const e of allEndpoints) {
+                if (seenEndpoints.has(e.protocol)) continue;
+                seenEndpoints.add(e.protocol);
+                await db.run(
+                    'INSERT INTO provider_endpoints (providerId, protocol, baseUrl, position) VALUES (?, ?, ?, ?)',
+                    [existingId, e.protocol, e.baseUrl, seenEndpoints.size - 1]
+                );
+            }
+
             // 删除旧模型关联
             await db.run('DELETE FROM provider_models WHERE providerId = ?', [existingId]);
             await cleanupOrphanedModels();
@@ -1376,10 +1637,33 @@ app.post('/api/providers/import', async (req, res) => {
 
         // 创建新厂商
         const result = await db.run(
-            'INSERT INTO providers (name, type, baseUrl, apiKey, active, protocolConvert) VALUES (?, ?, ?, ?, ?, ?)',
-            [p.name, p.type, p.baseUrl, p.apiKey || null, p.active ? 1 : 0, p.protocolConvert ? 1 : 0]
+            'INSERT INTO providers (name, slug, type, baseUrl, apiKey, keyStrategy, active) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [p.name, p.slug || null, p.type, p.baseUrl || '', p.apiKey || null, p.keyStrategy || 'sticky', p.active ? 1 : 0]
         );
         const providerId = result.lastID;
+
+        // 创建 API Keys
+        const newKeysToImport = (p.apiKeys && p.apiKeys.length > 0) ? p.apiKeys : (p.apiKey ? [{ apiKey: p.apiKey, weight: 1 }] : []);
+        for (let ki = 0; ki < newKeysToImport.length; ki++) {
+            await db.run('INSERT INTO provider_api_keys (providerId, apiKey, weight, position) VALUES (?, ?, ?, ?)',
+                [providerId, newKeysToImport[ki].apiKey, newKeysToImport[ki].weight || 1, ki]);
+        }
+
+        // 创建端点
+        const seenEndpoints = new Set();
+        const allEndpoints = [];
+        if (p.baseUrl) allEndpoints.push({ protocol: p.type, baseUrl: p.baseUrl });
+        for (const e of (p.endpoints || [])) {
+            if (!allEndpoints.some(x => x.protocol === e.protocol)) allEndpoints.push(e);
+        }
+        for (const e of allEndpoints) {
+            if (seenEndpoints.has(e.protocol)) continue;
+            seenEndpoints.add(e.protocol);
+            await db.run(
+                'INSERT INTO provider_endpoints (providerId, protocol, baseUrl, position) VALUES (?, ?, ?, ?)',
+                [providerId, e.protocol, e.baseUrl, seenEndpoints.size - 1]
+            );
+        }
 
         // 关联模型（全部创建新 managed_models 条目）
         let nextPos = (await db.get('SELECT COALESCE(MAX(position), -1) + 1 as pos FROM managed_models')).pos;
@@ -1405,7 +1689,10 @@ app.post('/api/providers/import', async (req, res) => {
 app.get('/api/config/export', async (req, res) => {
     const includeSecrets = String(req.query.includeSecrets || '') === '1';
     const providers = await db.all(
-        'SELECT id, name, type, baseUrl, apiKey, defaultModelId, active, protocolConvert, deletedAt, createdAt, position FROM providers ORDER BY id ASC'
+        'SELECT id, name, slug, type, baseUrl, apiKey, keyStrategy, defaultModelId, active, deletedAt, createdAt, position FROM providers ORDER BY id ASC'
+    );
+    const providerApiKeys = await db.all(
+        'SELECT * FROM provider_api_keys ORDER BY providerId ASC, position ASC, id ASC'
     );
     const managedModels = await db.all(
         'SELECT id, name, active, createdAt, position FROM managed_models ORDER BY id ASC'
@@ -1419,9 +1706,21 @@ app.get('/api/config/export', async (req, res) => {
     const modelRules = await db.all(
         'SELECT id, pattern, targetModel, priority, enabled FROM model_rules ORDER BY priority DESC, id ASC'
     );
+    const providerEndpoints = await db.all(
+        'SELECT id, providerId, protocol, baseUrl, position, createdAt FROM provider_endpoints ORDER BY id ASC'
+    );
+    const apiKeysByProvider = new Map();
+    for (const k of providerApiKeys) {
+        if (!apiKeysByProvider.has(k.providerId)) apiKeysByProvider.set(k.providerId, []);
+        apiKeysByProvider.get(k.providerId).push(k);
+    }
+
     const safeProviders = includeSecrets
         ? providers
         : providers.map((p) => ({ ...p, apiKey: '' }));
+    const safeApiKeys = includeSecrets
+        ? providerApiKeys
+        : providerApiKeys.map((k) => ({ ...k, apiKey: '***' }));
     const safeApps = includeSecrets
         ? apps
         : apps.map((a) => ({ ...a, key: '' }));
@@ -1432,6 +1731,8 @@ app.get('/api/config/export', async (req, res) => {
         exportedAt: new Date().toISOString(),
         config: {
             providers: safeProviders,
+            providerApiKeys: safeApiKeys,
+            providerEndpoints,
             managedModels,
             providerModels,
             apps: safeApps,
@@ -1448,6 +1749,7 @@ app.post('/api/config/import', async (req, res) => {
     }
 
     const providers = Array.isArray(payload.providers) ? payload.providers : [];
+    const providerEndpoints = Array.isArray(payload.providerEndpoints) ? payload.providerEndpoints : [];
     const managedModels = Array.isArray(payload.managedModels) ? payload.managedModels : [];
     const providerModels = Array.isArray(payload.providerModels) ? payload.providerModels : [];
     const apps = Array.isArray(payload.apps) ? payload.apps : [];
@@ -1458,6 +1760,7 @@ app.post('/api/config/import', async (req, res) => {
 
         // 清理旧配置（保留 admin_users/admin_sessions/conversation_logs/stats_events）
         await db.run('UPDATE providers SET defaultModelId = NULL');
+        await db.run('DELETE FROM provider_endpoints');
         await db.run('DELETE FROM provider_models');
         await db.run('DELETE FROM client_keys');
         await db.run('DELETE FROM model_rules');
@@ -1473,8 +1776,23 @@ app.post('/api/config/import', async (req, res) => {
 
         for (const p of providers) {
             await db.run(
-                'INSERT INTO providers (id, name, type, baseUrl, apiKey, defaultModelId, active, protocolConvert, deletedAt, createdAt, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                [p.id, p.name, p.type, p.baseUrl, p.apiKey || null, p.defaultModelId || null, p.active ? 1 : 0, p.protocolConvert ? 1 : 0, p.deletedAt || null, p.createdAt || null, p.position ?? 0]
+                "INSERT INTO providers (id, name, slug, type, baseUrl, apiKey, keyStrategy, defaultModelId, active, deletedAt, createdAt, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [p.id, p.name, p.slug || null, p.type, p.baseUrl || '', p.apiKey || null, p.keyStrategy || 'sticky', p.defaultModelId || null, p.active ? 1 : 0, p.deletedAt || null, p.createdAt || null, p.position ?? 0]
+            );
+        }
+
+        const providerApiKeys = Array.isArray(payload.providerApiKeys) ? payload.providerApiKeys : [];
+        for (const k of providerApiKeys) {
+            await db.run(
+                'INSERT INTO provider_api_keys (providerId, apiKey, weight, position, createdAt) VALUES (?, ?, ?, ?, ?)',
+                [k.providerId, k.apiKey, k.weight || 1, k.position ?? 0, k.createdAt || null]
+            );
+        }
+
+        for (const e of providerEndpoints) {
+            await db.run(
+                'INSERT OR IGNORE INTO provider_endpoints (id, providerId, protocol, baseUrl, position, createdAt) VALUES (?, ?, ?, ?, ?, ?)',
+                [e.id, e.providerId, e.protocol, e.baseUrl, e.position ?? 0, e.createdAt || null]
             );
         }
 
@@ -1511,6 +1829,7 @@ app.post('/api/config/import', async (req, res) => {
             ok: true,
             counts: {
                 providers: providers.length,
+                providerEndpoints: providerEndpoints.length,
                 managedModels: managedModels.length,
                 providerModels: providerModels.length,
                 apps: apps.length,
@@ -1628,8 +1947,9 @@ app.get('/api/logs', async (req, res) => {
             l.isStream, l.streamBroken, l.requestBytes, l.responseBytes, l.latencyMs,
             l.upstreamStatus, l.clientStatus, l.tokensIn, l.tokensOut, l.tokensTotal,
             l.ttfbMs, l.chunkCount, l.streamDurationMs, l.disconnectReason, l.clientApp,
+            l.clientProtocol, l.needsConversion,
             substr(l.responseBody, 1, 200) as responseBody,
-            p.name as providerName, ck.name as clientKeyName
+            p.name as providerName, p.type as providerType, ck.name as clientKeyName
         FROM conversation_logs l
         LEFT JOIN providers p ON l.providerId = p.id
         LEFT JOIN client_keys ck ON l.clientKeyId = ck.id
@@ -2501,34 +2821,71 @@ app.post(['/proxy', /^\/proxy\/.*/], async (req, res) => {
 
     const { model, messages, stream } = req.body;
 
-    // 1. Get Provider (App-specific or Global Default)
     let provider;
-    if (clientKeyData.providerId) {
-        provider = await db.get('SELECT * FROM providers WHERE id = ?', [clientKeyData.providerId]);
-        if (provider) console.log(`[Proxy] Using App-specific provider: ${provider.name}`);
+    let actualModel = model;
+
+    // ---- Slug-based provider routing: "slug/model-name" ----
+    let slugResolved = false;
+    if (!isMagicProxyModel(model) && model && model.includes('/')) {
+        const idx = model.indexOf('/');
+        const slug = model.substring(0, idx).trim();
+        const restModel = model.substring(idx + 1).trim();
+        if (slug && restModel) {
+            const hinted = await db.get('SELECT * FROM providers WHERE slug = ? AND deletedAt IS NULL', [slug]);
+            if (!hinted) {
+                return res.status(400).json({
+                    error: `Model '${model}' not found. Use 'llmpylon' or a model name formatted as 'slug/model-name'.`
+                });
+            }
+            provider = hinted;
+            actualModel = restModel;
+            slugResolved = true;
+            console.log(`[Proxy] Slug-routed to provider: ${provider.name}, model: ${actualModel}`);
+        }
     }
 
-    if (!provider) {
-        provider = await db.get('SELECT * FROM providers WHERE active = 1');
-        if (provider) console.log(`[Proxy] Using Global Default provider: ${provider.name}`);
+    // Reject non-llmpylon models that aren't valid slug/model-name
+    if (!isMagicProxyModel(model) && !slugResolved) {
+        return res.status(400).json({
+            error: `Model '${model}' not found. Use 'llmpylon' or a model name formatted as 'slug/model-name'.`
+        });
+    }
+
+    // 1. Get Provider (App-specific or Global Default) — only if not slug-resolved
+    if (!slugResolved) {
+        if (clientKeyData.providerId) {
+            provider = await db.get('SELECT * FROM providers WHERE id = ?', [clientKeyData.providerId]);
+            if (provider) console.log(`[Proxy] Using App-specific provider: ${provider.name}`);
+        }
+
+        if (!provider) {
+            provider = await db.get('SELECT * FROM providers WHERE active = 1');
+            if (provider) console.log(`[Proxy] Using Global Default provider: ${provider.name}`);
+        }
     }
 
     if (!provider) {
         return res.status(500).json({ error: 'No active provider configured' });
     }
-    if (!provider.apiKey) {
+
+    // Load API keys and select one
+    const apiKeyRows = await db.all('SELECT * FROM provider_api_keys WHERE providerId = ? ORDER BY position ASC, id ASC', [provider.id]);
+    const selectedKey = selectKey(apiKeyRows, clientKeyData.id, provider.keyStrategy || 'sticky');
+    if (!selectedKey) {
         return res.status(500).json({ error: `Provider '${provider.name}' has no API Key configured.` });
     }
 
-    let actualModel = model;
-    if (!isMagicProxyModel(model)) {
-        const rules = await db.all('SELECT id, pattern, targetModel, priority FROM model_rules WHERE enabled = 1 ORDER BY priority DESC, id ASC');
-        const ruleResult = applyModelRules(model, rules);
-        if (ruleResult.matched) {
-            actualModel = ruleResult.actualModel;
-            console.log(`[Proxy] Model Rule matched: '${ruleResult.rule.pattern}' -> '${ruleResult.rule.targetModel}' (requested='${model}')`);
-        }
-    } else {
+    // Model resolution — only for non-slug-resolved (llmpylon) path
+    if (!slugResolved) {
+        actualModel = model;
+        if (!isMagicProxyModel(model)) {
+            const rules = await db.all('SELECT id, pattern, targetModel, priority FROM model_rules WHERE enabled = 1 ORDER BY priority DESC, id ASC');
+            const ruleResult = applyModelRules(model, rules);
+            if (ruleResult.matched) {
+                actualModel = ruleResult.actualModel;
+                console.log(`[Proxy] Model Rule matched: '${ruleResult.rule.pattern}' -> '${ruleResult.rule.targetModel}' (requested='${model}')`);
+            }
+        } else {
         let managedModelName = null;
 
         if (clientKeyData.managedModelId) {
@@ -2562,11 +2919,12 @@ app.post(['/proxy', /^\/proxy\/.*/], async (req, res) => {
             console.warn(`[Proxy] Model '${MAGIC_PROXY_MODEL_LOWER}' requested but no managed model is configured. Using client model string as-is.`);
         }
     }
+    }
 
     console.log(`[Proxy] Final Route: Provider=${provider.name} (${provider.type}), Model=${actualModel}`);
     const mask = (key) => key ? `${key.substring(0, 6)}...${key.substring(key.length - 4)}` : 'null';
     console.log(`[Proxy] Client Key: ${mask(authHeader)}`);
-    console.log(`[Proxy] Provider Key: ${mask(provider.apiKey)}`);
+    console.log(`[Proxy] Provider Key: ${mask(selectedKey.apiKey)} (${apiKeyRows.length > 1 ? apiKeyRows.length + ' keys, ' + (provider.keyStrategy || 'sticky') : 'single key'})`);
 
     // Extract path suffix after /proxy (no query string — easier endpoint aggregation)
     let pathSuffix = req.url.substring('/proxy'.length) || '/';
@@ -2594,11 +2952,12 @@ app.post(['/proxy', /^\/proxy\/.*/], async (req, res) => {
     }
     const clientRequestHeaders = JSON.stringify(clientHeadersForLog);
 
+    const clientProtocolStr = isClientOpenAI ? 'openai' : isClientAnthropic ? 'anthropic' : null;
     const logResult = await db.run(
         `INSERT INTO conversation_logs (
             providerId, clientKeyId, model, actualModel, requestBody, status, requestAt, clientUrl,
-            clientUserAgent, clientIp, httpMethod, requestPath, isStream, requestBytes, clientRequestHeaders, clientApp
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            clientUserAgent, clientIp, httpMethod, requestPath, isStream, requestBytes, clientRequestHeaders, clientApp, clientProtocol
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
             provider.id,
             clientKeyData.id,
@@ -2615,7 +2974,8 @@ app.post(['/proxy', /^\/proxy\/.*/], async (req, res) => {
             isStreamFlag,
             requestBytes,
             clientRequestHeaders,
-            clientApp
+            clientApp,
+            clientProtocolStr
         ]
         );
     const logId = logResult.lastID;
@@ -2625,6 +2985,7 @@ app.post(['/proxy', /^\/proxy\/.*/], async (req, res) => {
         id: logId,
         status: 'waiting',
         providerName: provider.name,
+        providerType: provider.type,
         clientKeyId: clientKeyData.id,
         clientKeyName: clientKeyData.name,
         requestAt,
@@ -2636,45 +2997,40 @@ app.post(['/proxy', /^\/proxy\/.*/], async (req, res) => {
         httpMethod,
         requestPath,
         isStream: isStreamFlag,
-        requestBytes
+        requestBytes,
+        clientProtocol: clientProtocolStr
     });
 
-    // Protocol validation (after log creation so errors are recorded)
-    const hasValidProtocol = isClientOpenAI || isClientAnthropic;
-    const protocolConvertOn = provider.protocolConvert === 1;
-    const isNative = isProtocolNative(provider.type, isClientOpenAI, isClientAnthropic);
-    const needsResponseConversion = hasValidProtocol && protocolConvertOn && !isNative;
-    if (hasValidProtocol && ((protocolConvertOn && isNative) || (!protocolConvertOn && !isNative))) {
-        const errorMsg = getProtocolError(isClientOpenAI, isClientAnthropic);
-        const fullMsg = errorMsg + '。请在厂商配置中检查协议转换开关设置。';
-        console.log(`[Proxy] Protocol error: ${errorMsg} (provider=${provider.name}, type=${provider.type}, convertOn=${protocolConvertOn})`);
-        const responseAt = new Date().toISOString();
-        const latencyMs = new Date(responseAt) - new Date(requestAt);
-        await db.run(
-            `UPDATE conversation_logs SET responseBody = ?, status = ?, responseAt = ?, latencyMs = ?, upstreamStatus = ?, clientStatus = ?, responseBytes = ?, streamBroken = 1, tokensIn = 0, tokensOut = 0, tokensTotal = 0 WHERE id = ?`,
-            [fullMsg, 'error', responseAt, Number.isFinite(latencyMs) ? Math.round(latencyMs) : null, null, 400, Buffer.byteLength(fullMsg, 'utf8'), logId]
+    // Resolve endpoint & conversion
+    const clientProtocol = isClientOpenAI ? 'openai' : isClientAnthropic ? 'anthropic' : null;
+    let effectiveBaseUrl = provider.baseUrl;
+    let effectiveUrlProtocol = provider.type; // protocol for URL construction
+    let needsResponseConversion = false;
+    if (clientProtocol) {
+        const endpoint = await db.get(
+            'SELECT * FROM provider_endpoints WHERE providerId = ? AND protocol = ?',
+            [provider.id, clientProtocol]
         );
-        io.to('admins').emit('log_update', {
-            id: logId,
-            status: 'error',
-            responseBody: fullMsg,
-            responseAt,
-            latencyMs: Number.isFinite(latencyMs) ? Math.round(latencyMs) : null,
-            clientStatus: 400,
-            responseBytes: Buffer.byteLength(fullMsg, 'utf8'),
-            streamBroken: 1,
-            tokensIn: 0,
-            tokensOut: 0,
-            tokensTotal: 0
-        });
-        const clientProtocol = isClientOpenAI ? 'openai' : isClientAnthropic ? 'anthropic' : 'unknown';
-        await db.run(
-            `INSERT INTO stats_events (appId, providerId, requestedModel, actualModel, status, requestAt, responseAt, latencyMs, tokensIn, tokensOut, tokensTotal, errorMessage, isStream, ttfbMs, streamDurationMs, chunkCount, responseBytes, streamBroken, clientProtocol, retryCount, upstreamStatus, clientStatus)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 0, NULL, NULL, NULL, 0, 0, ?, 0, NULL, ?)`,
-            [clientKeyData.id, provider.id, model || 'unknown', actualModel || null, 'error', requestAt, responseAt, null, fullMsg, clientProtocol, 400]
-        );
-        getNotifier()?.handleRequestCompleted(logId);
-        return res.status(400).json({ error: fullMsg });
+        if (endpoint) {
+            effectiveBaseUrl = endpoint.baseUrl;
+            effectiveUrlProtocol = endpoint.protocol;
+            console.log(`[Proxy] Matched endpoint for ${clientProtocol}: ${effectiveBaseUrl}`);
+        } else {
+            const primaryEndpoint = await db.get(
+                'SELECT * FROM provider_endpoints WHERE providerId = ? AND protocol = ?',
+                [provider.id, provider.type]
+            );
+            if (primaryEndpoint) {
+                effectiveBaseUrl = primaryEndpoint.baseUrl;
+            }
+            needsResponseConversion = true;
+            console.log(`[Proxy] No endpoint for ${clientProtocol}, will convert to ${provider.type} via ${effectiveBaseUrl}`);
+        }
+    }
+
+    // Save protocol conversion info to log
+    if (clientProtocolStr) {
+        await db.run('UPDATE conversation_logs SET needsConversion = ? WHERE id = ?', [needsResponseConversion ? 1 : 0, logId]);
     }
 
     let targetUrl = '';
@@ -2703,8 +3059,8 @@ app.post(['/proxy', /^\/proxy\/.*/], async (req, res) => {
                     if (tools) targetBody.tools = tools;
                     if (req.body.tool_choice) targetBody.tool_choice = convertAnthropicToolChoiceToOpenAI(req.body.tool_choice);
                 }
-                targetUrl = buildTargetUrl(provider.baseUrl, pathSuffix, provider.type, needsResponseConversion);
-                upstreamHeaders = await buildUpstreamHeaders(req.headers, provider.apiKey, true, false);
+                targetUrl = buildTargetUrl(effectiveBaseUrl, pathSuffix, effectiveUrlProtocol, needsResponseConversion);
+                upstreamHeaders = await buildUpstreamHeaders(req.headers, selectedKey.apiKey, true, effectiveUrlProtocol === 'anthropic');
                 if (targetBody.stream) {
                     targetBody.stream_options = targetBody.stream_options || { include_usage: true };
                 }
@@ -2722,8 +3078,8 @@ app.post(['/proxy', /^\/proxy\/.*/], async (req, res) => {
                     if (tools) targetBody.tools = tools;
                     if (req.body.tool_choice) targetBody.tool_choice = convertOpenAIToolChoiceToAnthropic(req.body.tool_choice);
                 }
-                targetUrl = buildTargetUrl(provider.baseUrl, pathSuffix, provider.type, needsResponseConversion);
-                upstreamHeaders = await buildUpstreamHeaders(req.headers, provider.apiKey, true, true);
+                targetUrl = buildTargetUrl(effectiveBaseUrl, pathSuffix, effectiveUrlProtocol, needsResponseConversion);
+                upstreamHeaders = await buildUpstreamHeaders(req.headers, selectedKey.apiKey, true, effectiveUrlProtocol === 'anthropic');
             } else {
                 const msg = `不支持的厂商类型: ${provider.type}`;
                 const responseAt = new Date().toISOString();
@@ -2959,9 +3315,9 @@ app.post(['/proxy', /^\/proxy\/.*/], async (req, res) => {
                                     }
                                 } else {
                                     // --- Native protocol: detect completion markers ---
-                                    if (provider.type === 'openai' && text.includes('data: [DONE]')) {
+                                    if (effectiveUrlProtocol === 'openai' && text.includes('data: [DONE]')) {
                                         streamCompleted = true;
-                                    } else if (provider.type === 'anthropic' && text.includes('event: message_stop')) {
+                                    } else if (effectiveUrlProtocol === 'anthropic' && text.includes('event: message_stop')) {
                                         streamCompleted = true;
                                     }
                                 }
@@ -3282,11 +3638,11 @@ app.post(['/proxy', /^\/proxy\/.*/], async (req, res) => {
             }
 
             // Construct final URL
-            targetUrl = buildTargetUrl(provider.baseUrl, pathSuffix, provider.type, needsResponseConversion);
+            targetUrl = buildTargetUrl(effectiveBaseUrl, pathSuffix, effectiveUrlProtocol, needsResponseConversion);
 
             console.log(`[Proxy] Forwarding to OpenAI: ${targetUrl}`);
             // Use filtered headers from client, override auth
-            const openaiHeaders = await buildUpstreamHeaders(req.headers, provider.apiKey, false, false);
+            const openaiHeaders = await buildUpstreamHeaders(req.headers, selectedKey.apiKey, false, effectiveUrlProtocol === 'anthropic');
 
             proxyUserAgent = pickOutgoingUserAgent(openaiHeaders);
 
@@ -3347,11 +3703,11 @@ app.post(['/proxy', /^\/proxy\/.*/], async (req, res) => {
             }
 
             // Construct final URL
-            targetUrl = buildTargetUrl(provider.baseUrl, pathSuffix, provider.type, needsResponseConversion);
+            targetUrl = buildTargetUrl(effectiveBaseUrl, pathSuffix, effectiveUrlProtocol, needsResponseConversion);
 
             console.log(`[Proxy] Forwarding to Anthropic: ${targetUrl}`);
             // Use filtered headers from client, override auth
-            const anthropicHeaders = await buildUpstreamHeaders(req.headers, provider.apiKey, false, true);
+            const anthropicHeaders = await buildUpstreamHeaders(req.headers, selectedKey.apiKey, false, effectiveUrlProtocol === 'anthropic');
 
             proxyUserAgent = pickOutgoingUserAgent(anthropicHeaders);
 
